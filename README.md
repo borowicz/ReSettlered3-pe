@@ -270,5 +270,6 @@ All options below can be configured from the in-game **Options** menu (`Cmd+,`),
 
 Licensed under **GNU General Public License v3.0 or later (GPL-3.0-or-later)** — see [LICENSE](LICENSE) and [CREDITS.md](CREDITS.md).
 
-- The x86-to-C static recompiler (`recomp/`), PE loader (`common/`), and Win32/DirectX/SDL3 runtime (`runtime/`) are adapted from [ReSettlered IV](https://github.com/fthomys/ReSettlered4) (`GPL-3.0-or-later`).
+- The x86-to-C static recompiler (`recomp/`), PE loader (`common/`), and Win32/DirectX/SDL3 runtime (`runtime/`) are adapted from [ReSettlered IV](https://github.com/fthomys/ReSettlered4) (`GPL-3.0-or-later`). Personal Edition: [borowicz/ReSettlered4-pe](https://github.com/borowicz/ReSettlered4-pe).
+- What this program sends, and what stays on disk, is in [PRIVACY.md](PRIVACY.md).
 - *The Settlers III* (*Die Siedler III*) was developed by Blue Byte and is published by Ubisoft. This project is an independent open-source engine reimplementation and is not affiliated with or endorsed by Ubisoft or Blue Byte.

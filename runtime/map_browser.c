@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #define MAP_REPO "settlers-united/s3-maps"
 #define MAP_API_TREE "https://api.github.com/repos/" MAP_REPO "/git/trees/HEAD?recursive=1"
 #define MAX_CATALOG_MAPS 1200
+#define MAP_MAX_BYTES (8u * 1024u * 1024u)
 
 static pthread_mutex_t mb_mu = PTHREAD_MUTEX_INITIALIZER;
 static MapBrowserItem *mb_items;
@@ -135,16 +137,89 @@ static void refresh_installed_flags_locked(void)
     }
 }
 
+/* -q ignores ~/.curlrc. HTTPS only, including redirects. No shell. */
+static void curl_silence(int fd)
+{
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull < 0)
+        return;
+    dup2(devnull, fd);
+    if (devnull != fd)
+        close(devnull);
+}
+
+static bool branch_name_ok(const char *b)
+{
+    size_t n = 0;
+    if (!b || !b[0])
+        return false;
+    for (const char *p = b; *p; p++, n++) {
+        unsigned char c = (unsigned char)*p;
+        if (n >= 31)
+            return false;
+        if (c == '.') {
+            if (p[1] == '.')
+                return false;
+            continue;
+        }
+        if (c == '/') {
+            if (p == b || p[1] == 0 || p[1] == '/')
+                return false;
+            continue;
+        }
+        if (!isalnum(c) && c != '-' && c != '_')
+            return false;
+    }
+    return true;
+}
+
+static bool map_file_name_ok(const char *name)
+{
+    size_t n;
+    if (!name || name[0] == '.' || !has_map_ext(name))
+        return false;
+    n = strlen(name);
+    if (n >= 128)
+        return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':')
+            return false;
+    }
+    return true;
+}
+
+static bool map_rel_path_ok(const char *path)
+{
+    if (!path || !path[0] || path[0] == '/' || strlen(path) >= 256)
+        return false;
+    const char *p = path;
+    while (*p) {
+        if (p[0] == '.' && p[1] == '.' && (p[2] == '/' || p[2] == 0))
+            return false;
+        const char *slash = strchr(p, '/');
+        if (!slash)
+            return map_file_name_ok(p);
+        if (slash == p)
+            return false;
+        p = slash + 1;
+    }
+    return false;
+}
+
 /* Safe fork+execvp curl helper: captures response body into malloc'd buffer (max_bytes). */
 static uint8_t *curl_fetch_memory(const char *url, int timeout_sec, size_t max_bytes, size_t *out_len)
 {
     *out_len = 0;
+    if (max_bytes > MAP_MAX_BYTES)
+        max_bytes = MAP_MAX_BYTES;
     int fds[2];
     if (pipe(fds) != 0)
         return NULL;
 
-    char tbuf[16];
+    char tbuf[16], lim[16];
     snprintf(tbuf, sizeof tbuf, "%d", timeout_sec);
+    snprintf(lim, sizeof lim, "%u", MAP_MAX_BYTES);
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -156,15 +231,15 @@ static uint8_t *curl_fetch_memory(const char *url, int timeout_sec, size_t max_b
         close(fds[0]);
         dup2(fds[1], STDOUT_FILENO);
         close(fds[1]);
-        FILE *devnull = fopen("/dev/null", "wb");
-        if (devnull) {
-            dup2(fileno(devnull), STDERR_FILENO);
-            fclose(devnull);
-        }
+        curl_silence(STDERR_FILENO);
         char *argv[] = {
-            "curl", "-fsSL",
+            "curl", "-q", "-fsSL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "3",
             "--connect-timeout", "10",
             "--max-time", tbuf,
+            "--max-filesize", lim,
             "-A", "ReSettlered3-MapBrowser/1.0",
             (char *)url,
             NULL
@@ -223,23 +298,24 @@ static bool curl_download_file(const char *url, const char *dest_path, int timeo
 {
     char tmp_path[VFS_HOST_MAX];
     snprintf(tmp_path, sizeof tmp_path, "%s.tmp.%d", dest_path, (int)getpid());
-    char tbuf[16];
+    char tbuf[16], lim[16];
     snprintf(tbuf, sizeof tbuf, "%d", timeout_sec);
+    snprintf(lim, sizeof lim, "%u", MAP_MAX_BYTES);
 
     pid_t pid = fork();
     if (pid < 0)
         return false;
     if (pid == 0) {
-        FILE *devnull = fopen("/dev/null", "wb");
-        if (devnull) {
-            dup2(fileno(devnull), STDOUT_FILENO);
-            dup2(fileno(devnull), STDERR_FILENO);
-            fclose(devnull);
-        }
+        curl_silence(STDOUT_FILENO);
+        curl_silence(STDERR_FILENO);
         char *argv[] = {
-            "curl", "-fsSL",
+            "curl", "-q", "-fsSL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-redirs", "3",
             "--connect-timeout", "10",
             "--max-time", tbuf,
+            "--max-filesize", lim,
             "-A", "ReSettlered3-MapBrowser/1.0",
             "-o", tmp_path,
             (char *)url,
@@ -256,7 +332,7 @@ static bool curl_download_file(const char *url, const char *dest_path, int timeo
         return false;
     }
     struct stat st;
-    if (stat(tmp_path, &st) != 0 || st.st_size < 4096) {
+    if (stat(tmp_path, &st) != 0 || st.st_size < 4096 || (uint64_t)st.st_size > MAP_MAX_BYTES) {
         unlink(tmp_path);
         return false;
     }
@@ -352,7 +428,7 @@ static void *catalog_worker(void *arg)
         Json *j = json_parse((const char *)braw, err, sizeof err);
         if (j) {
             const Json *db = json_get(j, "default_branch");
-            if (db && db->type == J_STR && db->str && db->str[0])
+            if (db && db->type == J_STR && branch_name_ok(db->str))
                 snprintf(branch, sizeof branch, "%s", db->str);
             json_free(j);
         }
@@ -400,7 +476,7 @@ static void *catalog_worker(void *arg)
             const Json *sz = json_get(ent, "size");
             if (!ty || ty->type != J_STR || strcmp(ty->str, "blob") != 0)
                 continue;
-            if (!pa || pa->type != J_STR || !has_map_ext(pa->str))
+            if (!pa || pa->type != J_STR || !map_rel_path_ok(pa->str))
                 continue;
             const char *slash = strrchr(pa->str, '/');
             const char *base = slash ? slash + 1 : pa->str;
@@ -445,7 +521,8 @@ static void *download_one_worker(void *arg)
     DownloadJob *job = arg;
     char dir[VFS_HOST_MAX];
     bool ok = false;
-    if (user_maps_dir(dir, sizeof dir)) {
+    if (branch_name_ok(job->branch) && map_rel_path_ok(job->path) && map_file_name_ok(job->name) &&
+        user_maps_dir(dir, sizeof dir)) {
         mkdir_p(dir);
         char enc[512], url[768], dest[VFS_HOST_MAX];
         url_encode_path(job->path, enc, sizeof enc);
@@ -554,10 +631,13 @@ static void *starter_pack_worker(void *arg)
         }
 
         char enc[512], url[768], dest[VFS_HOST_MAX];
-        url_encode_path(path, enc, sizeof enc);
-        snprintf(url, sizeof url, "https://raw.githubusercontent.com/%s/%s/%s", MAP_REPO, branch, enc);
-        snprintf(dest, sizeof dest, "%s/%s", dir, name);
-        bool ok = curl_download_file(url, dest, 45);
+        bool ok = false;
+        if (branch_name_ok(branch) && map_rel_path_ok(path) && map_file_name_ok(name)) {
+            url_encode_path(path, enc, sizeof enc);
+            snprintf(url, sizeof url, "https://raw.githubusercontent.com/%s/%s/%s", MAP_REPO, branch, enc);
+            snprintf(dest, sizeof dest, "%s/%s", dir, name);
+            ok = curl_download_file(url, dest, 45);
+        }
         done++;
         if (ok)
             ok_count++;
@@ -645,7 +725,8 @@ void map_browser_install(int index)
 void map_browser_remove(int index)
 {
     pthread_mutex_lock(&mb_mu);
-    if (index < 0 || index >= mb_count || !mb_items[index].removable || !opt.user_dir) {
+    if (index < 0 || index >= mb_count || !mb_items[index].removable || !opt.user_dir ||
+        !map_file_name_ok(mb_items[index].name)) {
         pthread_mutex_unlock(&mb_mu);
         return;
     }

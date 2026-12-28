@@ -55,6 +55,8 @@
 #define DPSESSION_MIGRATEHOST          0x00000004u
 #define DPSESSION_JOINDISABLED         0x00000008u
 #define DPSESSION_PASSWORDREQUIRED     0x00000040u
+/* DirectPlay 7 bit the game itself tests. The constant above does not match it. */
+#define DPSESSION_PASSWORDREQUIRED_DX  0x00000400u
 
 #define DPRECEIVE_ALL                  0x00000001u
 #define DPRECEIVE_TOPLAYER             0x00000002u
@@ -474,6 +476,25 @@ static void ser_sess(Buf *b, const DPSessInfo *s)
         buf_u32(b, s->user[i]);
     buf_str(b, s->name, DP_NAME_MAX);
     buf_str(b, s->password, DP_PASS_MAX);
+}
+
+/* Discovery is unauthenticated. Advertise that a password is required, never the password. */
+static void ser_sess_public(Buf *b, const DPSessInfo *s)
+{
+    DPSessInfo pub = *s;
+    if (pub.password[0]) {
+        pub.password[0] = 0;
+        pub.flags |= DPSESSION_PASSWORDREQUIRED_DX;
+    }
+    ser_sess(b, &pub);
+}
+
+static void sess_strip_password(DPSessInfo *s)
+{
+    if (!s->password[0])
+        return;
+    s->password[0] = 0;
+    s->flags |= DPSESSION_PASSWORDREQUIRED_DX;
 }
 
 static bool deser_sess(const uint8_t **p, size_t *rem, DPSessInfo *s)
@@ -905,10 +926,11 @@ static void record_discovered_in(DPDiscovered *table, const DPSessInfo *info,
     d->host_port = host_port;
     d->last_seen_us = now;
     if (log_new)
-        rt_log("dplay: discovered session '%s' at %u.%u.%u.%u:%u (%u/%u players)",
-               info->name, host_addr & 0xffu, (host_addr >> 8) & 0xffu,
-               (host_addr >> 16) & 0xffu, (host_addr >> 24) & 0xffu,
-               host_port, info->current_players, info->max_players);
+        rt_log("dplay: discovered session '%s' (%u/%u players)",
+               info->name, info->current_players, info->max_players);
+    DEBUG("dplay: session '%s' at %u.%u.%u.%u:%u",
+          info->name, host_addr & 0xffu, (host_addr >> 8) & 0xffu,
+          (host_addr >> 16) & 0xffu, (host_addr >> 24) & 0xffu, host_port);
 }
 
 static void dp_record_discovered(DPInst *dp, const DPSessInfo *info, uint32_t host_addr, uint16_t host_port)
@@ -993,7 +1015,7 @@ static void host_handle_frame(DPInst *dp, int peer_idx, uint16_t type, const uin
             (guid_is_zero(want_app) || !memcmp(want_app, dp->session.guid_app, 16))) {
             Buf b = {0};
             buf_u16(&b, dp->host_port);
-            ser_sess(&b, &dp->session);
+            ser_sess_public(&b, &dp->session);
             peer_send_frame(p, WMSG_ENUM_RSP, b.data, (uint32_t)b.len);
             free(b.data);
         }
@@ -1027,7 +1049,7 @@ static void host_handle_frame(DPInst *dp, int peer_idx, uint16_t type, const uin
         buf_u32(&b, status);
         if (status == DP_OK) {
             p->joined = true;
-            ser_sess(&b, &dp->session);
+            ser_sess_public(&b, &dp->session);
             uint32_t count = 0;
             for (int i = 0; i < DP_MAX_PLAYERS; i++)
                 if (dp->players[i].used)
@@ -1036,7 +1058,7 @@ static void host_handle_frame(DPInst *dp, int peer_idx, uint16_t type, const uin
             for (int i = 0; i < DP_MAX_PLAYERS; i++)
                 if (dp->players[i].used)
                     ser_player(&b, &dp->players[i]);
-            rt_log("dplay: accepted client peer %d from %u.%u.%u.%u",
+            DEBUG("dplay: accepted client peer %d from %u.%u.%u.%u",
                    peer_idx, p->addr & 0xffu, (p->addr >> 8) & 0xffu,
                    (p->addr >> 16) & 0xffu, (p->addr >> 24) & 0xffu);
         } else {
@@ -1194,6 +1216,7 @@ static void client_handle_frame(DPInst *dp, uint16_t type, const uint8_t *body, 
                 dp->join_done = true;
                 return;
             }
+            sess_strip_password(&si);
             dp->session = si;
             for (uint32_t i = 0; i < nplayers; i++) {
                 uint32_t pid = 0, dlen = 0;
@@ -1340,6 +1363,7 @@ static void client_handle_frame(DPInst *dp, uint16_t type, const uint8_t *body, 
         DPSessInfo si;
         if (!deser_sess(&cur, &rem, &si))
             return;
+        sess_strip_password(&si);
         uint32_t cur_pl = dp->session.current_players;
         dp->session = si;
         dp->session.current_players = cur_pl;
@@ -1489,6 +1513,7 @@ static void dp_poll_tcp_probe(DPInst *dp)
             if (rd_take_u16(&cur, &rem, &hport) && deser_sess(&cur, &rem, &si)) {
                 /* Use target_port if Direct-IP used a NAT-mapped port */
                 uint16_t use_port = dp->target_port ? dp->target_port : hport;
+                sess_strip_password(&si);
                 dp_record_discovered(dp, &si, dp->target_addr, use_port);
             }
             if (dp->tcp_probe_sock != HOST_SOCK_NONE) {
@@ -1529,7 +1554,7 @@ static void dp_poll_instance(DPInst *dp)
             buf_u16(&b, DP_DISC_RSP);
             buf_u16(&b, DP_WIRE_VERSION);
             buf_u16(&b, dp->host_port);
-            ser_sess(&b, &dp->session);
+            ser_sess_public(&b, &dp->session);
             int sr = host_sock_sendto(dp->disc_host_sock, b.data, (int)b.len, from_addr, from_port);
             DEBUG("dplay: host sent UDP disc rsp %zu bytes (rc=%d, err=%d)", b.len, sr, sr < 0 ? host_net_error() : 0);
             free(b.data);
@@ -1622,8 +1647,10 @@ static void dp_poll_instance(DPInst *dp)
             size_t rem = (size_t)(n - 8);
             uint16_t hport = 0;
             DPSessInfo si;
-            if (rd_take_u16(&cur, &rem, &hport) && deser_sess(&cur, &rem, &si))
+            if (rd_take_u16(&cur, &rem, &hport) && deser_sess(&cur, &rem, &si)) {
+                sess_strip_password(&si);
                 dp_record_discovered(dp, &si, from_addr, hport);
+            }
         }
     }
 
@@ -1862,9 +1889,10 @@ static void parse_inet_target(DPInst *dp, const char *str)
     if (!dp->target_port)
         dp->target_port = default_target_port();
     if (host_net_resolve(dp->target_host, &dp->target_addr)) {
-        rt_log("dplay: Direct-IP target '%s' -> %u.%u.%u.%u:%u",
-               dp->target_host, dp->target_addr & 0xffu, (dp->target_addr >> 8) & 0xffu,
-               (dp->target_addr >> 16) & 0xffu, (dp->target_addr >> 24) & 0xffu, dp->target_port);
+        rt_log("dplay: Direct-IP target '%s' resolved", dp->target_host);
+        DEBUG("dplay: Direct-IP target '%s' -> %u.%u.%u.%u:%u",
+              dp->target_host, dp->target_addr & 0xffu, (dp->target_addr >> 8) & 0xffu,
+              (dp->target_addr >> 16) & 0xffu, (dp->target_addr >> 24) & 0xffu, dp->target_port);
     } else {
         rt_log("dplay: Direct-IP target '%s' could not be resolved yet", dp->target_host);
     }
@@ -2466,9 +2494,10 @@ static void dp_Open(void)
             return;
         }
         host_sock_option(cs, 6, 1, 1); /* TCP_NODELAY */
-        rt_log("dplay: joining session at %u.%u.%u.%u:%u...",
-               host_addr & 0xffu, (host_addr >> 8) & 0xffu,
-               (host_addr >> 16) & 0xffu, (host_addr >> 24) & 0xffu, host_port);
+        rt_log("dplay: joining session");
+        DEBUG("dplay: joining session at %u.%u.%u.%u:%u",
+              host_addr & 0xffu, (host_addr >> 8) & 0xffu,
+              (host_addr >> 16) & 0xffu, (host_addr >> 24) & 0xffu, host_port);
         if (!host_sock_connect(cs, host_addr, dp_htons(host_port))) {
             if (host_net_error() != 10035) {
                 host_sock_close(cs);
@@ -2829,7 +2858,7 @@ static void dp_SetSessionDesc(void)
     upd.current_players = dp->session.current_players;
     dp->session = upd;
     Buf b = {0};
-    ser_sess(&b, &dp->session);
+    ser_sess_public(&b, &dp->session);
     host_broadcast_frame(dp, -1, WMSG_SESSION_DESC, b.data, (uint32_t)b.len);
     free(b.data);
     RET_STD(3, DP_OK);

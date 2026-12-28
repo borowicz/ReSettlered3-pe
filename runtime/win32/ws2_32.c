@@ -984,7 +984,7 @@ static void ws_gethostbyname(void)
         n = 1;
     else {
         /* other names stay unresolved, so nothing asks a name server (PRIVACY.md) */
-        rt_log("ws2_32: gethostbyname(%s): not looked up", name);
+        DEBUG("ws2_32: gethostbyname(%s): not looked up", name);
         wsa_fail(WSAHOST_NOT_FOUND);
         RET_STD(1, 0);
         return;

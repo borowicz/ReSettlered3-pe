@@ -29,22 +29,55 @@ REPO = "settlers-united/s3-maps"
 API_REPO = f"https://api.github.com/repos/{REPO}"
 API_TREE = f"https://api.github.com/repos/{REPO}/git/trees/HEAD?recursive=1"
 USER_AGENT = "ReSettlered3-MapInstaller/1.0"
+ALLOWED_HOSTS = {"api.github.com", "raw.githubusercontent.com"}
+MAX_BODY = 8 * 1024 * 1024
+
+
+class GuardRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parts = urllib.parse.urlsplit(newurl)
+        if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
+            raise urllib.error.URLError(f"refusing redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 # Preferred player-count buckets when picking a balanced starter pack
 STARTER_BUCKETS = [2, 2, 2, 4, 4, 4, 6, 6, 8, 8, 10, 12]
 
 
+def branch_name_ok(branch: str) -> bool:
+    if not branch or len(branch) > 31 or branch.startswith("/") or branch.endswith("/"):
+        return False
+    if ".." in branch.split("/"):
+        return False
+    return all(part and re.fullmatch(r"[A-Za-z0-9._-]+", part) for part in branch.split("/"))
+
+
+def map_name_ok(name: str) -> bool:
+    if not name or name != Path(name).name or name.startswith(".") or len(name) >= 128:
+        return False
+    if any(c in name for c in "/\\:") or any(ord(c) < 32 for c in name):
+        return False
+    return name.lower().endswith(".map")
+
+
 def http_get(url: str, timeout: int = 30) -> bytes:
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
+        raise urllib.error.URLError(f"refusing {url}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    opener = urllib.request.build_opener(GuardRedirect)
+    with opener.open(req, timeout=timeout) as resp:
+        data = resp.read(MAX_BODY + 1)
+    if len(data) > MAX_BODY:
+        raise urllib.error.URLError("response exceeds 8 MiB")
+    return data
 
 
 def detect_default_branch() -> str:
     try:
         info = json.loads(http_get(API_REPO, timeout=15).decode("utf-8"))
         branch = info.get("default_branch")
-        if branch:
+        if isinstance(branch, str) and branch_name_ok(branch):
             return branch
     except Exception:
         pass
@@ -61,6 +94,8 @@ def fetch_catalog() -> list[dict]:
         if not path.lower().endswith(".map"):
             continue
         name = Path(path).name
+        if not map_name_ok(name) or ".." in Path(path).parts:
+            continue
         stem = Path(path).stem
         players = infer_players(stem)
         maps.append({
@@ -141,18 +176,25 @@ def default_dest(use_user_dir: bool) -> Path:
 
 
 def raw_url(branch: str, rel_path: str) -> str:
-    quoted = "/".join(urllib.parse.quote(part) for part in rel_path.split("/"))
+    if not branch_name_ok(branch):
+        raise ValueError(f"refusing branch {branch!r}")
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"refusing path {rel_path!r}")
+    quoted = "/".join(urllib.parse.quote(part) for part in parts)
     return f"https://raw.githubusercontent.com/{REPO}/{branch}/{quoted}"
 
 
 def download_one(branch: str, item: dict, dest_dir: Path, force: bool) -> tuple[str, str]:
+    if not map_name_ok(item["name"]):
+        raise ValueError(f"refusing map name {item['name']!r}")
     target = dest_dir / item["name"]
     if target.exists() and not force and target.stat().st_size >= 4096:
         return ("skipped", item["name"])
     url = raw_url(branch, item["path"])
     data = http_get(url, timeout=45)
-    if len(data) < 4096:
-        raise ValueError(f"unexpected small file ({len(data)} bytes)")
+    if len(data) < 4096 or len(data) > MAX_BODY:
+        raise ValueError(f"unexpected file size ({len(data)} bytes)")
     tmp = target.with_suffix(target.suffix + ".tmp")
     tmp.write_bytes(data)
     os.replace(tmp, target)
