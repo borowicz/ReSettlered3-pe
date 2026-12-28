@@ -7,7 +7,8 @@ ReSettlered III contains no copyrighted game files or assets; every player suppl
 
 The x86-to-C static recompiler (`recomp/`), PE loader (`common/`), and Win32/DirectX/SDL3 runtime
 (`runtime/`) are adapted from **ReSettlered IV** (`https://github.com/fthomys/ReSettlered4`),
-licensed under **GPL-3.0-or-later**.
+licensed under **GPL-3.0-or-later**. The Personal Edition line of that runtime is
+[borowicz/ReSettlered4-pe](https://github.com/borowicz/ReSettlered4-pe).
 
 ## Community Maps
 
